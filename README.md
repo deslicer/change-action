@@ -2,6 +2,8 @@
 
 GitHub Action that installs the [`deslicer`](https://github.com/deslicer/cli) CLI from signed GitHub Releases and optionally runs `deslicer change` commands.
 
+Deslicer Automation Platform (DAP) [change plans](https://deslicer.ai/docs/automation-platform/change-plans).
+
 ## Usage
 
 Install only (expose `deslicer` on `PATH`):
