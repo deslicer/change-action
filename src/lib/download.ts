@@ -1,4 +1,5 @@
 import * as exec from '@actions/exec';
+import { spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -9,7 +10,7 @@ import {
   RELEASE_WORKFLOW_IDENTITY_PREFIX,
   RELEASE_WORKFLOW_MAIN_IDENTITY,
 } from './constants';
-import { ensureCosign } from './cosign';
+import { withVerifiedCosign } from './cosign';
 import { artifactName, binaryFileName, rustTarget } from './platform';
 import type { InstalledBinary, ResolvedRelease } from './types';
 import { tempExtractDir } from './cache';
@@ -44,35 +45,40 @@ export async function verifySha256File(archivePath: string, shaPath: string): Pr
   }
 }
 
+function runCosign(binary: string, args: string[]): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    const verifier = spawn(binary, args, { stdio: 'inherit' });
+    verifier.once('error', reject);
+    verifier.once('close', resolve);
+  });
+}
+
 export async function verifyCosignSignature(
   archivePath: string,
   sigPath: string,
   certPath: string,
   tag: string,
 ): Promise<void> {
-  const cosign = await ensureCosign();
-  const identities = [
-    RELEASE_WORKFLOW_MAIN_IDENTITY,
-    `${RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
-  ];
-  for (const identity of identities) {
-    const code = await exec.exec(
-      cosign,
-      [
+  await withVerifiedCosign(async (cosign) => {
+    const identities = [
+      RELEASE_WORKFLOW_MAIN_IDENTITY,
+      `${RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
+    ];
+    for (const identity of identities) {
+      const code = await runCosign(cosign, [
         'verify-blob',
         `--certificate-identity=${identity}`,
         `--certificate-oidc-issuer=${COSIGN_OIDC_ISSUER}`,
         `--signature=${sigPath}`,
         `--certificate=${certPath}`,
         archivePath,
-      ],
-      { ignoreReturnCode: true },
-    );
-    if (code === 0) {
-      return;
+      ]);
+      if (code === 0) {
+        return;
+      }
     }
-  }
-  throw new Error('cosign signature verification failed for deslicer CLI archive');
+    throw new Error('cosign signature verification failed for deslicer CLI archive');
+  });
 }
 
 async function extractArchive(archivePath: string, destDir: string, platform: NodeJS.Platform): Promise<void> {

@@ -28396,7 +28396,7 @@ function tempExtractDir() {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.COSIGN_VERSION = exports.COSIGN_OIDC_ISSUER = exports.RELEASE_WORKFLOW_MAIN_IDENTITY = exports.RELEASE_WORKFLOW_IDENTITY_PREFIX = exports.GITHUB_API = exports.CLI_REPO_NAME = exports.CLI_REPO_OWNER = void 0;
+exports.COSIGN_BINARIES = exports.COSIGN_VERSION = exports.COSIGN_OIDC_ISSUER = exports.RELEASE_WORKFLOW_MAIN_IDENTITY = exports.RELEASE_WORKFLOW_IDENTITY_PREFIX = exports.GITHUB_API = exports.CLI_REPO_NAME = exports.CLI_REPO_OWNER = void 0;
 exports.CLI_REPO_OWNER = 'deslicer';
 exports.CLI_REPO_NAME = 'cli';
 exports.GITHUB_API = 'https://api.github.com';
@@ -28404,6 +28404,30 @@ exports.RELEASE_WORKFLOW_IDENTITY_PREFIX = 'https://github.com/deslicer/cli/.git
 exports.RELEASE_WORKFLOW_MAIN_IDENTITY = 'https://github.com/deslicer/cli/.github/workflows/release.yml@refs/heads/main';
 exports.COSIGN_OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
 exports.COSIGN_VERSION = '2.4.1';
+// Update these pins with COSIGN_VERSION using the upstream release checksum list:
+// https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign_checksums.txt
+exports.COSIGN_BINARIES = {
+    'linux-x64': {
+        name: 'cosign-linux-amd64',
+        sha256: '8b24b946dd5809c6bd93de08033bcf6bc0ed7d336b7785787c080f574b89249b',
+    },
+    'linux-arm64': {
+        name: 'cosign-linux-arm64',
+        sha256: '3b2e2e3854d0356c45fe6607047526ccd04742d20bd44afb5be91fa2a6e7cb4a',
+    },
+    'darwin-x64': {
+        name: 'cosign-darwin-amd64',
+        sha256: '666032ca283da92b6f7953965688fd51200fdc891a86c19e05c98b898ea0af4e',
+    },
+    'darwin-arm64': {
+        name: 'cosign-darwin-arm64',
+        sha256: '13343856b69f70388c4fe0b986a31dde5958e444b41be22d785d3dc5e1a9cc62',
+    },
+    'win32-x64': {
+        name: 'cosign-windows-amd64.exe',
+        sha256: '8d57f8a42a981d27290c4227271fa9f0f62ca6630eb4a21d316bd6b01405b87c',
+    },
+};
 
 
 /***/ }),
@@ -28448,21 +28472,15 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.cosignBinaryPath = cosignBinaryPath;
-exports.ensureCosign = ensureCosign;
+exports.withVerifiedCosign = withVerifiedCosign;
 const tc = __importStar(__nccwpck_require__(3472));
+const node_crypto_1 = __nccwpck_require__(7598);
+const node_fs_1 = __nccwpck_require__(3024);
 const fs = __importStar(__nccwpck_require__(1455));
+const os = __importStar(__nccwpck_require__(8161));
 const path = __importStar(__nccwpck_require__(6760));
 const constants_1 = __nccwpck_require__(8386);
 const COSIGN_TOOL_NAME = 'cosign';
-function cosignAssetName(platform, arch) {
-    if (platform === 'win32') {
-        return 'cosign-windows-amd64.exe';
-    }
-    if (platform === 'darwin') {
-        return arch === 'arm64' ? 'cosign-darwin-arm64' : 'cosign-darwin-amd64';
-    }
-    return arch === 'arm64' ? 'cosign-linux-arm64' : 'cosign-linux-amd64';
-}
 function installedName(platform) {
     return platform === 'win32' ? 'cosign.exe' : 'cosign';
 }
@@ -28471,22 +28489,59 @@ function cosignBinaryPath(toolDir, platform = process.platform) {
     const name = installedName(platform);
     return platform === 'win32' ? path.win32.join(toolDir, name) : path.posix.join(toolDir, name);
 }
-async function ensureCosign() {
-    const cachedDir = tc.find(COSIGN_TOOL_NAME, constants_1.COSIGN_VERSION);
-    if (cachedDir) {
-        return cosignBinaryPath(cachedDir);
+async function matchesChecksum(file, expected) {
+    const hash = (0, node_crypto_1.createHash)('sha256');
+    for await (const chunk of (0, node_fs_1.createReadStream)(file)) {
+        hash.update(chunk);
     }
-    const asset = cosignAssetName(process.platform, process.arch);
-    const url = `https://github.com/sigstore/cosign/releases/download/v${constants_1.COSIGN_VERSION}/${asset}`;
-    const downloadPath = await tc.downloadTool(url);
-    const binaryName = installedName(process.platform);
-    const target = path.join(path.dirname(downloadPath), binaryName);
-    await fs.rename(downloadPath, target);
-    if (process.platform !== 'win32') {
-        await fs.chmod(target, 0o755);
+    return hash.digest('hex') === expected;
+}
+async function stageCachedBinary(source, target, expected) {
+    try {
+        if (!(await fs.lstat(source)).isFile()) {
+            return false;
+        }
+        await fs.copyFile(source, target);
+        if (await matchesChecksum(target, expected)) {
+            return true;
+        }
     }
-    const toolDir = await tc.cacheFile(target, binaryName, COSIGN_TOOL_NAME, constants_1.COSIGN_VERSION);
-    return cosignBinaryPath(toolDir);
+    catch {
+        // Missing or unreadable cache entries can be replaced by a verified download.
+    }
+    await fs.rm(target, { force: true });
+    return false;
+}
+async function withVerifiedCosign(run) {
+    const asset = constants_1.COSIGN_BINARIES[`${process.platform}-${process.arch}`];
+    if (!asset) {
+        throw new Error(`No pinned Cosign binary for ${process.platform}-${process.arch}`);
+    }
+    // Run the verified copy from a private directory so the shared cache is never executed directly.
+    const tempDir = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'change-action-cosign-'));
+    try {
+        const target = cosignBinaryPath(tempDir);
+        const cachedDir = tc.find(COSIGN_TOOL_NAME, constants_1.COSIGN_VERSION);
+        const fromCache = cachedDir !== '' &&
+            await stageCachedBinary(cosignBinaryPath(cachedDir), target, asset.sha256);
+        if (!fromCache) {
+            const url = `https://github.com/sigstore/cosign/releases/download/v${constants_1.COSIGN_VERSION}/${asset.name}`;
+            await tc.downloadTool(url, target);
+            if (!(await matchesChecksum(target, asset.sha256))) {
+                throw new Error(`SHA-256 checksum mismatch for Cosign ${asset.name} v${constants_1.COSIGN_VERSION}`);
+            }
+        }
+        if (process.platform !== 'win32') {
+            await fs.chmod(target, 0o755);
+        }
+        if (!fromCache) {
+            await tc.cacheFile(target, installedName(process.platform), COSIGN_TOOL_NAME, constants_1.COSIGN_VERSION);
+        }
+        return await run(target);
+    }
+    finally {
+        await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
+    }
 }
 
 
@@ -28535,6 +28590,7 @@ exports.verifySha256File = verifySha256File;
 exports.verifyCosignSignature = verifyCosignSignature;
 exports.downloadAndVerify = downloadAndVerify;
 const exec = __importStar(__nccwpck_require__(5236));
+const node_child_process_1 = __nccwpck_require__(1421);
 const crypto = __importStar(__nccwpck_require__(7598));
 const fs = __importStar(__nccwpck_require__(1455));
 const path = __importStar(__nccwpck_require__(6760));
@@ -28569,26 +28625,34 @@ async function verifySha256File(archivePath, shaPath) {
         throw new Error('SHA-256 checksum mismatch for deslicer CLI archive');
     }
 }
+function runCosign(binary, args) {
+    return new Promise((resolve, reject) => {
+        const verifier = (0, node_child_process_1.spawn)(binary, args, { stdio: 'inherit' });
+        verifier.once('error', reject);
+        verifier.once('close', resolve);
+    });
+}
 async function verifyCosignSignature(archivePath, sigPath, certPath, tag) {
-    const cosign = await (0, cosign_1.ensureCosign)();
-    const identities = [
-        constants_1.RELEASE_WORKFLOW_MAIN_IDENTITY,
-        `${constants_1.RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
-    ];
-    for (const identity of identities) {
-        const code = await exec.exec(cosign, [
-            'verify-blob',
-            `--certificate-identity=${identity}`,
-            `--certificate-oidc-issuer=${constants_1.COSIGN_OIDC_ISSUER}`,
-            `--signature=${sigPath}`,
-            `--certificate=${certPath}`,
-            archivePath,
-        ], { ignoreReturnCode: true });
-        if (code === 0) {
-            return;
+    await (0, cosign_1.withVerifiedCosign)(async (cosign) => {
+        const identities = [
+            constants_1.RELEASE_WORKFLOW_MAIN_IDENTITY,
+            `${constants_1.RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
+        ];
+        for (const identity of identities) {
+            const code = await runCosign(cosign, [
+                'verify-blob',
+                `--certificate-identity=${identity}`,
+                `--certificate-oidc-issuer=${constants_1.COSIGN_OIDC_ISSUER}`,
+                `--signature=${sigPath}`,
+                `--certificate=${certPath}`,
+                archivePath,
+            ]);
+            if (code === 0) {
+                return;
+            }
         }
-    }
-    throw new Error('cosign signature verification failed for deslicer CLI archive');
+        throw new Error('cosign signature verification failed for deslicer CLI archive');
+    });
 }
 async function extractArchive(archivePath, destDir, platform) {
     await fs.mkdir(destDir, { recursive: true });
@@ -29057,6 +29121,14 @@ module.exports = require("https");
 
 "use strict";
 module.exports = require("net");
+
+/***/ }),
+
+/***/ 1421:
+/***/ ((module) => {
+
+"use strict";
+module.exports = require("node:child_process");
 
 /***/ }),
 
