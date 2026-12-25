@@ -3,14 +3,14 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as exec from '@actions/exec';
+import { withVerifiedCosign } from '../src/lib/cosign';
 import { verifyCosignSignature, verifySha256File } from '../src/lib/download';
 
 jest.mock('@actions/exec');
-jest.mock('../src/lib/cosign', () => ({
-  ensureCosign: jest.fn().mockResolvedValue('/cache/cosign'),
-}));
+jest.mock('../src/lib/cosign');
 
 const mockedExec = jest.mocked(exec.exec);
+const mockedWithCosign = jest.mocked(withVerifiedCosign);
 
 describe('verifySha256File', () => {
   it('accepts matching checksum sidecar', async () => {
@@ -37,6 +37,7 @@ describe('verifySha256File', () => {
 describe('verifyCosignSignature', () => {
   beforeEach(() => {
     mockedExec.mockReset();
+    mockedWithCosign.mockImplementation((run) => run('/runner temp/cosign'));
   });
 
   it('accepts releases signed by the main release workflow', async () => {
@@ -45,7 +46,7 @@ describe('verifyCosignSignature', () => {
     await verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.5.0');
 
     expect(mockedExec).toHaveBeenCalledWith(
-      '/cache/cosign',
+      '"/runner temp/cosign"',
       expect.arrayContaining([
         '--certificate-identity=https://github.com/deslicer/cli/.github/workflows/release.yml@refs/heads/main',
       ]),
@@ -59,11 +60,19 @@ describe('verifyCosignSignature', () => {
     await verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.3.2');
 
     expect(mockedExec).toHaveBeenLastCalledWith(
-      '/cache/cosign',
+      '"/runner temp/cosign"',
       expect.arrayContaining([
         '--certificate-identity=https://github.com/deslicer/cli/.github/workflows/release.yml@refs/tags/v1.3.2',
       ]),
       { ignoreReturnCode: true },
     );
+  });
+
+  it('does not execute Cosign if its checksum verification fails', async () => {
+    mockedWithCosign.mockRejectedValueOnce(new Error('SHA-256 checksum mismatch for Cosign'));
+
+    await expect(verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.5.0'))
+      .rejects.toThrow('SHA-256 checksum mismatch for Cosign');
+    expect(mockedExec).not.toHaveBeenCalled();
   });
 });

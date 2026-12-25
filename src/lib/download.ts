@@ -9,7 +9,7 @@ import {
   RELEASE_WORKFLOW_IDENTITY_PREFIX,
   RELEASE_WORKFLOW_MAIN_IDENTITY,
 } from './constants';
-import { ensureCosign } from './cosign';
+import { withVerifiedCosign } from './cosign';
 import { artifactName, binaryFileName, rustTarget } from './platform';
 import type { InstalledBinary, ResolvedRelease } from './types';
 import { tempExtractDir } from './cache';
@@ -50,29 +50,32 @@ export async function verifyCosignSignature(
   certPath: string,
   tag: string,
 ): Promise<void> {
-  const cosign = await ensureCosign();
-  const identities = [
-    RELEASE_WORKFLOW_MAIN_IDENTITY,
-    `${RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
-  ];
-  for (const identity of identities) {
-    const code = await exec.exec(
-      cosign,
-      [
-        'verify-blob',
-        `--certificate-identity=${identity}`,
-        `--certificate-oidc-issuer=${COSIGN_OIDC_ISSUER}`,
-        `--signature=${sigPath}`,
-        `--certificate=${certPath}`,
-        archivePath,
-      ],
-      { ignoreReturnCode: true },
-    );
-    if (code === 0) {
-      return;
+  await withVerifiedCosign(async (cosign) => {
+    // @actions/exec parses its first argument as a command line.
+    const commandLine = `"${cosign.replace(/[\\"]/g, '\\$&')}"`;
+    const identities = [
+      RELEASE_WORKFLOW_MAIN_IDENTITY,
+      `${RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
+    ];
+    for (const identity of identities) {
+      const code = await exec.exec(
+        commandLine,
+        [
+          'verify-blob',
+          `--certificate-identity=${identity}`,
+          `--certificate-oidc-issuer=${COSIGN_OIDC_ISSUER}`,
+          `--signature=${sigPath}`,
+          `--certificate=${certPath}`,
+          archivePath,
+        ],
+        { ignoreReturnCode: true },
+      );
+      if (code === 0) {
+        return;
+      }
     }
-  }
-  throw new Error('cosign signature verification failed for deslicer CLI archive');
+    throw new Error('cosign signature verification failed for deslicer CLI archive');
+  });
 }
 
 async function extractArchive(archivePath: string, destDir: string, platform: NodeJS.Platform): Promise<void> {

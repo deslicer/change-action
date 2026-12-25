@@ -1,19 +1,12 @@
 import * as tc from '@actions/tool-cache';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
-import { COSIGN_VERSION } from './constants';
+import { COSIGN_BINARIES, COSIGN_VERSION } from './constants';
 
 const COSIGN_TOOL_NAME = 'cosign';
-
-function cosignAssetName(platform: NodeJS.Platform, arch: string): string {
-  if (platform === 'win32') {
-    return 'cosign-windows-amd64.exe';
-  }
-  if (platform === 'darwin') {
-    return arch === 'arm64' ? 'cosign-darwin-arm64' : 'cosign-darwin-amd64';
-  }
-  return arch === 'arm64' ? 'cosign-linux-arm64' : 'cosign-linux-amd64';
-}
 
 function installedName(platform: NodeJS.Platform): string {
   return platform === 'win32' ? 'cosign.exe' : 'cosign';
@@ -25,21 +18,58 @@ export function cosignBinaryPath(toolDir: string, platform: NodeJS.Platform = pr
   return platform === 'win32' ? path.win32.join(toolDir, name) : path.posix.join(toolDir, name);
 }
 
-export async function ensureCosign(): Promise<string> {
-  const cachedDir = tc.find(COSIGN_TOOL_NAME, COSIGN_VERSION);
-  if (cachedDir) {
-    return cosignBinaryPath(cachedDir);
+async function matchesChecksum(file: string, expected: string): Promise<boolean> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex') === expected;
+}
+
+async function stageCachedBinary(source: string, target: string, expected: string): Promise<boolean> {
+  try {
+    if (!(await fs.lstat(source)).isFile()) {
+      return false;
+    }
+    await fs.copyFile(source, target);
+    if (await matchesChecksum(target, expected)) {
+      return true;
+    }
+  } catch {
+    // Missing or unreadable cache entries can be replaced by a verified download.
+  }
+  await fs.rm(target, { force: true });
+  return false;
+}
+
+export async function withVerifiedCosign<T>(run: (binary: string) => Promise<T>): Promise<T> {
+  const asset = COSIGN_BINARIES[`${process.platform}-${process.arch}`];
+  if (!asset) {
+    throw new Error(`No pinned Cosign binary for ${process.platform}-${process.arch}`);
   }
 
-  const asset = cosignAssetName(process.platform, process.arch);
-  const url = `https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${asset}`;
-  const downloadPath = await tc.downloadTool(url);
-  const binaryName = installedName(process.platform);
-  const target = path.join(path.dirname(downloadPath), binaryName);
-  await fs.rename(downloadPath, target);
-  if (process.platform !== 'win32') {
-    await fs.chmod(target, 0o755);
+  // Run the verified copy from a private directory so the shared cache is never executed directly.
+  const tempDir = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'change-action-cosign-'));
+  try {
+    const target = cosignBinaryPath(tempDir);
+    const cachedDir = tc.find(COSIGN_TOOL_NAME, COSIGN_VERSION);
+    const fromCache = cachedDir !== '' &&
+      await stageCachedBinary(cosignBinaryPath(cachedDir), target, asset.sha256);
+    if (!fromCache) {
+      const url = `https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${asset.name}`;
+      await tc.downloadTool(url, target);
+      if (!(await matchesChecksum(target, asset.sha256))) {
+        throw new Error(`SHA-256 checksum mismatch for Cosign ${asset.name} v${COSIGN_VERSION}`);
+      }
+    }
+    if (process.platform !== 'win32') {
+      await fs.chmod(target, 0o755);
+    }
+    if (!fromCache) {
+      await tc.cacheFile(target, installedName(process.platform), COSIGN_TOOL_NAME, COSIGN_VERSION);
+    }
+    return await run(target);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 3 });
   }
-  const toolDir = await tc.cacheFile(target, binaryName, COSIGN_TOOL_NAME, COSIGN_VERSION);
-  return cosignBinaryPath(toolDir);
 }

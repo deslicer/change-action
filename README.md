@@ -71,6 +71,7 @@ Enterprise teams should pin `version-sha` or an immutable semver tag.
 ## Security
 
 Downloads are verified with SHA-256 checksums and cosign keyless signatures from the `deslicer/cli` release workflow. Unsigned or tampered artifacts fail closed.
+The action also verifies Cosign itself against the pinned Sigstore release digest for the runner platform, including when it restores Cosign from the runner tool cache.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
