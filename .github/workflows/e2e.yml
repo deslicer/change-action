@@ -48,11 +48,19 @@ jobs:
 
       - name: Assert deslicer version
         shell: bash
+        env:
+          CLI_VERSION: ${{ matrix.cli_version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version_out="$(deslicer --version)"
+          expected_tag="$CLI_VERSION"
+          if [[ "$expected_tag" == v1 ]]; then
+            expected_tag="$(gh api repos/deslicer/cli/releases/latest --jq '.tag_name')"
+            [[ "$expected_tag" == v1.* ]]
+          fi
+          version_out="$(GH_TOKEN='' deslicer --version)"
           echo "$version_out"
-          echo "$version_out" | grep -F '1.7.3' \
-            || { echo "::error::expected deslicer 1.7.3, got: $version_out"; exit 1; }
+          echo "$version_out" | grep -F "deslicer ${expected_tag#v} " \
+            || { echo "::error::expected deslicer ${expected_tag#v}, got: $version_out"; exit 1; }
 
   # Live round-trip against the staging Observer using the api-token
   # direct (App-free) mode: bundle a fixture app, upload it, create a

@@ -28590,6 +28590,7 @@ exports.verifySha256File = verifySha256File;
 exports.verifyCosignSignature = verifyCosignSignature;
 exports.downloadAndVerify = downloadAndVerify;
 const exec = __importStar(__nccwpck_require__(5236));
+const node_child_process_1 = __nccwpck_require__(1421);
 const crypto = __importStar(__nccwpck_require__(7598));
 const fs = __importStar(__nccwpck_require__(1455));
 const path = __importStar(__nccwpck_require__(6760));
@@ -28624,23 +28625,28 @@ async function verifySha256File(archivePath, shaPath) {
         throw new Error('SHA-256 checksum mismatch for deslicer CLI archive');
     }
 }
+function runCosign(binary, args) {
+    return new Promise((resolve, reject) => {
+        const verifier = (0, node_child_process_1.spawn)(binary, args, { stdio: 'inherit' });
+        verifier.once('error', reject);
+        verifier.once('close', resolve);
+    });
+}
 async function verifyCosignSignature(archivePath, sigPath, certPath, tag) {
     await (0, cosign_1.withVerifiedCosign)(async (cosign) => {
-        // @actions/exec parses its first argument as a command line.
-        const commandLine = `"${cosign.replace(/[\\"]/g, '\\$&')}"`;
         const identities = [
             constants_1.RELEASE_WORKFLOW_MAIN_IDENTITY,
             `${constants_1.RELEASE_WORKFLOW_IDENTITY_PREFIX}${tag}`,
         ];
         for (const identity of identities) {
-            const code = await exec.exec(commandLine, [
+            const code = await runCosign(cosign, [
                 'verify-blob',
                 `--certificate-identity=${identity}`,
                 `--certificate-oidc-issuer=${constants_1.COSIGN_OIDC_ISSUER}`,
                 `--signature=${sigPath}`,
                 `--certificate=${certPath}`,
                 archivePath,
-            ], { ignoreReturnCode: true });
+            ]);
             if (code === 0) {
                 return;
             }
@@ -29115,6 +29121,14 @@ module.exports = require("https");
 
 "use strict";
 module.exports = require("net");
+
+/***/ }),
+
+/***/ 1421:
+/***/ ((module) => {
+
+"use strict";
+module.exports = require("node:child_process");
 
 /***/ }),
 

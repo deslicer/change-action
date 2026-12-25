@@ -1,16 +1,25 @@
+import { ChildProcess, spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import * as exec from '@actions/exec';
 import { withVerifiedCosign } from '../src/lib/cosign';
 import { verifyCosignSignature, verifySha256File } from '../src/lib/download';
 
-jest.mock('@actions/exec');
+jest.mock('node:child_process', () => ({
+  ...jest.requireActual<typeof import('node:child_process')>('node:child_process'),
+  spawn: jest.fn(),
+}));
 jest.mock('../src/lib/cosign');
 
-const mockedExec = jest.mocked(exec.exec);
+const mockedSpawn = jest.mocked(spawn);
 const mockedWithCosign = jest.mocked(withVerifiedCosign);
+
+function exitWith(code: number): ChildProcess {
+  const child = new ChildProcess();
+  setImmediate(() => child.emit('close', code));
+  return child;
+}
 
 describe('verifySha256File', () => {
   it('accepts matching checksum sidecar', async () => {
@@ -36,36 +45,46 @@ describe('verifySha256File', () => {
 
 describe('verifyCosignSignature', () => {
   beforeEach(() => {
-    mockedExec.mockReset();
+    mockedSpawn.mockReset();
     mockedWithCosign.mockImplementation((run) => run('/runner temp/cosign'));
   });
 
   it('accepts releases signed by the main release workflow', async () => {
-    mockedExec.mockResolvedValue(0);
+    mockedSpawn.mockImplementation(() => exitWith(0));
 
     await verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.5.0');
 
-    expect(mockedExec).toHaveBeenCalledWith(
-      '"/runner temp/cosign"',
+    expect(mockedSpawn).toHaveBeenCalledWith(
+      '/runner temp/cosign',
       expect.arrayContaining([
         '--certificate-identity=https://github.com/deslicer/cli/.github/workflows/release.yml@refs/heads/main',
       ]),
-      { ignoreReturnCode: true },
+      { stdio: 'inherit' },
     );
   });
 
   it('falls back to the tag workflow identity', async () => {
-    mockedExec.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+    mockedSpawn.mockImplementationOnce(() => exitWith(1)).mockImplementationOnce(() => exitWith(0));
 
     await verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.3.2');
 
-    expect(mockedExec).toHaveBeenLastCalledWith(
-      '"/runner temp/cosign"',
+    expect(mockedSpawn).toHaveBeenLastCalledWith(
+      '/runner temp/cosign',
       expect.arrayContaining([
         '--certificate-identity=https://github.com/deslicer/cli/.github/workflows/release.yml@refs/tags/v1.3.2',
       ]),
-      { ignoreReturnCode: true },
+      { stdio: 'inherit' },
     );
+  });
+
+  it('passes a Windows cache path as one executable path', async () => {
+    const binary = 'C:\\runner temp\\cosign.exe';
+    mockedWithCosign.mockImplementationOnce((run) => run(binary));
+    mockedSpawn.mockImplementation(() => exitWith(0));
+
+    await verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.5.0');
+
+    expect(mockedSpawn).toHaveBeenCalledWith(binary, expect.any(Array), { stdio: 'inherit' });
   });
 
   it('does not execute Cosign if its checksum verification fails', async () => {
@@ -73,6 +92,6 @@ describe('verifyCosignSignature', () => {
 
     await expect(verifyCosignSignature('/archive', '/signature', '/certificate', 'v1.5.0'))
       .rejects.toThrow('SHA-256 checksum mismatch for Cosign');
-    expect(mockedExec).not.toHaveBeenCalled();
+    expect(mockedSpawn).not.toHaveBeenCalled();
   });
 });
